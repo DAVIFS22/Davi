@@ -1,12 +1,17 @@
 # 🎬 Bot de Figurinhas com Áudio para WhatsApp
 
-Mande um vídeo para o bot e ele devolve:
+Mande um vídeo para o bot e ele devolve uma **figurinha animada com som** 🔊,
+no formato novo do WhatsApp (lançado em novembro de 2026). Quem recebe toca no
+alto-falante da figurinha para ouvir.
 
-1. **a figurinha animada** (WebP 512×512, até 8 s)
-2. **o áudio do vídeo** como mensagem de voz, respondendo à figurinha
-
-> ⚠️ O WhatsApp **não toca som dentro de figurinhas**: o formato não aceita áudio.
-> Por isso o bot manda o som logo em seguida, como mensagem de voz ligada à figurinha.
+> ⚠️ **O recurso ainda está sendo liberado aos poucos.** Quem ainda não tem a
+> versão nova do WhatsApp vê só a figurinha animada, sem som. Para garantir,
+> use `AUDIO_MODE=ambos`, que manda também o áudio como mensagem de voz.
+>
+> O Baileys ainda não suporta esse formato oficialmente. O bot monta a mensagem
+> por conta própria (`src/sound-sticker.js`), com base em engenharia reversa da
+> comunidade. Se o WhatsApp mudar o formato, essa parte pode parar de funcionar.
+> Nesse caso o bot cai automaticamente para figurinha + mensagem de voz.
 
 ## Requisitos
 
@@ -43,6 +48,7 @@ A sessão fica salva na pasta `auth/`, então você só escaneia uma vez.
 | `MAX_SECONDS` | `8` | Duração máxima usada do vídeo |
 | `MAX_VIDEO_MB` | `30` | Tamanho máximo do vídeo recebido |
 | `PREFIX` | `!` | Prefixo dos comandos |
+| `AUDIO_MODE` | `nativo` | `nativo`: figurinha com som · `ambos`: figurinha com som + mensagem de voz · `separado`: figurinha muda + mensagem de voz |
 
 Exemplo: `STICKER_AUTHOR="Davi" MAX_SECONDS=6 npm start`
 
@@ -57,6 +63,7 @@ npm test
 - `src/index.js`: conexão com o WhatsApp (Baileys) e comandos
 - `src/converter.js`: ffmpeg, vídeo → WebP animado + áudio Opus
 - `src/exif.js`: grava o nome do pacote e o autor na figurinha
+- `src/sound-sticker.js`: monta e envia a figurinha com som nativa
 
 > O bot usa o Baileys, uma biblioteca não oficial. Use com moderação:
 > o WhatsApp pode banir números que mandam muitas mensagens automáticas.

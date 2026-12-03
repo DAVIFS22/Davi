@@ -10,21 +10,25 @@ import qrcode from 'qrcode-terminal';
 
 import { videoToStickerWithAudio } from './converter.js';
 import { addStickerMetadata } from './exif.js';
+import { installSoundStickerEncoder, sendSoundSticker } from './sound-sticker.js';
 
 const PACK_NAME = process.env.STICKER_PACK || 'Figurinhas com Áudio';
 const AUTHOR = process.env.STICKER_AUTHOR || 'Bot';
 const MAX_SECONDS = Number(process.env.MAX_SECONDS || 8);
 const MAX_VIDEO_MB = Number(process.env.MAX_VIDEO_MB || 30);
 const PREFIX = process.env.PREFIX || '!';
+// nativo: figurinha com som do WhatsApp (padrão)
+// separado: figurinha muda + áudio como mensagem de voz (jeito antigo)
+// ambos: figurinha com som + mensagem de voz, para quem ainda não tem o recurso
+const AUDIO_MODE = (process.env.AUDIO_MODE || 'nativo').toLowerCase();
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
 
 const HELP = [
   '🎬 *Bot de Figurinhas com Áudio*',
   '',
-  'Me mande um *vídeo* ou *GIF* que eu devolvo:',
-  '  1. a figurinha animada',
-  '  2. o áudio do vídeo como mensagem de voz, logo abaixo',
+  'Me mande um *vídeo* ou *GIF* que eu devolvo uma *figurinha animada com som* 🔊',
+  '(toque no alto-falante da figurinha para ouvir)',
   '',
   'Em grupos: mande o vídeo com a legenda *!fig* ou responda a um vídeo com *!fig*.',
   'Use *!fig crop* para recortar o centro em vez de deixar bordas transparentes.',
@@ -125,23 +129,12 @@ async function handleMessage(sock, msg) {
       { logger, reuploadRequest: sock.updateMediaMessage },
     );
 
-    const { sticker, audio } = await videoToStickerWithAudio(buffer, {
+    const { sticker, audio, audioSeconds } = await videoToStickerWithAudio(buffer, {
       maxSeconds: MAX_SECONDS,
       crop: args.includes('crop'),
     });
     const stickerWithMeta = await addStickerMetadata(sticker, { pack: PACK_NAME, author: AUTHOR });
-
-    const sent = await sock.sendMessage(jid, { sticker: stickerWithMeta }, { quoted: msg });
-
-    if (audio) {
-      // O WhatsApp não suporta som dentro da figurinha,
-      // então o áudio vai como mensagem de voz respondendo à figurinha.
-      await sock.sendMessage(
-        jid,
-        { audio, mimetype: 'audio/ogg; codecs=opus', ptt: true },
-        { quoted: sent },
-      );
-    }
+    await sendResult(sock, jid, msg, { sticker: stickerWithMeta, audio, audioSeconds });
 
     await sock.sendMessage(jid, { react: { text: '✅', key: msg.key } });
   } catch (err) {
@@ -156,7 +149,36 @@ async function handleMessage(sock, msg) {
   }
 }
 
+async function sendVoiceNote(sock, jid, audio, quoted) {
+  await sock.sendMessage(jid, { audio, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted });
+}
+
+/** Envia a figurinha (com som, quando houver) conforme AUDIO_MODE. */
+async function sendResult(sock, jid, msg, { sticker, audio, audioSeconds }) {
+  if (!audio) {
+    await sock.sendMessage(jid, { sticker }, { quoted: msg });
+    return;
+  }
+
+  if (AUDIO_MODE !== 'separado') {
+    try {
+      const sent = await sendSoundSticker(sock, jid, {
+        sticker, audio, seconds: audioSeconds, quoted: msg,
+      });
+      if (AUDIO_MODE === 'ambos') await sendVoiceNote(sock, jid, audio, sent);
+      return;
+    } catch (err) {
+      // Se o formato novo falhar, cai para o jeito antigo em vez de não mandar nada.
+      console.error('Figurinha com som falhou, enviando figurinha + áudio separados:', err.message);
+    }
+  }
+
+  const sent = await sock.sendMessage(jid, { sticker }, { quoted: msg });
+  await sendVoiceNote(sock, jid, audio, sent);
+}
+
 async function start() {
+  installSoundStickerEncoder();
   const { state, saveCreds } = await useMultiFileAuthState('auth');
   const { version } = await fetchLatestBaileysVersion();
 

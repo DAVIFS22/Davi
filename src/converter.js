@@ -3,8 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-// O WhatsApp recusa figurinhas animadas muito pesadas; ~1 MB é o teto prático.
-export const MAX_STICKER_BYTES = 1024 * 1024;
+// Limite do WhatsApp para figurinha animada.
+export const MAX_STICKER_BYTES = 500 * 1024;
 export const DEFAULT_MAX_SECONDS = 8;
 
 function run(cmd, args) {
@@ -20,6 +20,14 @@ function run(cmd, args) {
       else reject(new Error(`${cmd} saiu com código ${code}:\n${stderr.slice(-1500)}`));
     });
   });
+}
+
+/** Duração em segundos de um arquivo de mídia. */
+export async function durationOf(file) {
+  const { stdout } = await run('ffprobe', [
+    '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file,
+  ]);
+  return Number(stdout.trim()) || 0;
 }
 
 /** Retorna true se o arquivo tiver ao menos uma faixa de áudio. */
@@ -79,8 +87,8 @@ async function toAnimatedWebp(input, output, { maxSeconds, crop }) {
   );
 }
 
-/** Extrai o áudio como OGG/Opus mono, o formato de mensagem de voz do WhatsApp. */
-async function toVoiceNote(input, output, { maxSeconds }) {
+/** Extrai o áudio como Ogg/Opus mono 48 kHz, o formato que o WhatsApp usa. */
+async function toOpus(input, output, { maxSeconds }) {
   await run('ffmpeg', [
     '-y', '-hide_banner', '-loglevel', 'error',
     '-t', String(maxSeconds),
@@ -90,14 +98,15 @@ async function toVoiceNote(input, output, { maxSeconds }) {
     '-ar', '48000',
     '-c:a', 'libopus',
     '-b:a', '64k',
-    '-application', 'voip',
+    '-application', 'audio',
+    '-f', 'ogg',
     output,
   ]);
-  return readFile(output);
+  return { audio: await readFile(output), audioSeconds: await durationOf(output) };
 }
 
 /**
- * Converte um vídeo (Buffer) em { sticker, audio }.
+ * Converte um vídeo (Buffer) em { sticker, audio, audioSeconds }.
  * `audio` é null quando o vídeo não tem som.
  */
 export async function videoToStickerWithAudio(
@@ -109,14 +118,14 @@ export async function videoToStickerWithAudio(
     const input = path.join(dir, 'input');
     await writeFile(input, videoBuffer);
 
-    const [sticker, audio] = await Promise.all([
+    const [sticker, sound] = await Promise.all([
       toAnimatedWebp(input, path.join(dir, 'out.webp'), { maxSeconds, crop }),
       hasAudio(input).then((yes) =>
-        yes ? toVoiceNote(input, path.join(dir, 'out.ogg'), { maxSeconds }) : null,
+        yes ? toOpus(input, path.join(dir, 'out.ogg'), { maxSeconds }) : null,
       ),
     ]);
 
-    return { sticker, audio };
+    return { sticker, audio: sound?.audio ?? null, audioSeconds: sound?.audioSeconds ?? 0 };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
