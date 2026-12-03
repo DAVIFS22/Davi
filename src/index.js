@@ -1,3 +1,4 @@
+import { rmSync } from 'node:fs';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -281,9 +282,11 @@ async function start() {
 
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        console.log(
-          `Sessão encerrada. Apague a pasta "${AUTH_DIR}" e rode de novo para conectar outra vez.`,
-        );
+        // A sessão foi desconectada pelo celular (ou expirou): apaga a sessão velha
+        // para que a próxima inicialização gere um código/QR novo sozinha.
+        console.log('Sessão encerrada pelo WhatsApp. Apagando a sessão antiga...');
+        rmSync(AUTH_DIR, { recursive: true, force: true });
+        console.log('Rode o bot de novo para conectar outra vez.');
         process.exit(1);
       }
       if (code === DisconnectReason.restartRequired) {
