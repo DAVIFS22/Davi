@@ -11,6 +11,14 @@ import qrcode from 'qrcode-terminal';
 import { videoToStickerWithAudio } from './converter.js';
 import { addStickerMetadata } from './exif.js';
 import { installSoundStickerEncoder, sendSoundSticker } from './sound-sticker.js';
+import { formatPairingCode, normalizePhoneNumber, reconnectDelay } from './pairing.js';
+
+// Lê o arquivo .env (se existir). Variáveis já definidas no ambiente têm prioridade.
+try {
+  process.loadEnvFile();
+} catch (err) {
+  if (err.code !== 'ENOENT') console.error('Não consegui ler o arquivo .env:', err.message);
+}
 
 const PACK_NAME = process.env.STICKER_PACK || 'Figurinhas com Áudio';
 const AUTHOR = process.env.STICKER_AUTHOR || 'Bot';
@@ -21,6 +29,19 @@ const PREFIX = process.env.PREFIX || '!';
 // separado: figurinha muda + áudio como mensagem de voz (jeito antigo)
 // ambos: figurinha com som + mensagem de voz, para quem ainda não tem o recurso
 const AUDIO_MODE = (process.env.AUDIO_MODE || 'nativo').toLowerCase();
+// Pasta onde a sessão do WhatsApp fica salva (num servidor, aponte para o disco persistente).
+const AUTH_DIR = process.env.AUTH_DIR || 'auth';
+
+// Número do bot para login por código de pareamento (sem QR). Vazio = usa QR code.
+let PAIRING_NUMBER = null;
+if (process.env.PAIRING_NUMBER?.trim()) {
+  try {
+    PAIRING_NUMBER = normalizePhoneNumber(process.env.PAIRING_NUMBER);
+  } catch (err) {
+    console.error(`❌ ${err.message}`);
+    process.exit(1);
+  }
+}
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
 
@@ -177,9 +198,43 @@ async function sendResult(sock, jid, msg, { sticker, audio, audioSeconds }) {
   await sendVoiceNote(sock, jid, audio, sent);
 }
 
+function printPairingCode(code) {
+  const line = '='.repeat(52);
+  console.log(`
+${line}
+  CÓDIGO DE PAREAMENTO:   ${formatPairingCode(code)}
+${line}
+  No celular do bot (número +${PAIRING_NUMBER}):
+  1. Abra o WhatsApp → Aparelhos conectados → Conectar aparelho
+  2. Toque em "Conectar com número de telefone"
+  3. Digite o código acima
+  (o código vale por poucos minutos; se expirar, reinicie o bot)
+${line}
+`);
+}
+
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+let currentSock = null;
+
+/** Agenda uma nova conexão com espera crescente (2s, 4s, 8s... até 60s). */
+function scheduleReconnect(delayMs) {
+  if (reconnectTimer) return;
+  reconnectAttempts += 1;
+  const delay = delayMs ?? reconnectDelay(reconnectAttempts);
+  console.log(`Reconectando em ${Math.round(delay / 1000)}s (tentativa ${reconnectAttempts})...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    start().catch((err) => {
+      console.error('Erro ao iniciar a conexão:', err.message);
+      scheduleReconnect();
+    });
+  }, delay);
+}
+
 async function start() {
   installSoundStickerEncoder();
-  const { state, saveCreds } = await useMultiFileAuthState('auth');
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
   const { version } = await fetchLatestBaileysVersion();
 
   const sock = makeWASocket({
@@ -189,34 +244,75 @@ async function start() {
     browser: Browsers.ubuntu('Figurinhas'),
     markOnlineOnConnect: false,
   });
+  currentSock = sock;
 
-  sock.ev.on('creds.update', saveCreds);
+  const usePairingCode = Boolean(PAIRING_NUMBER) && !state.creds.registered;
+  let pairingRequested = false; // um pedido de código por conexão
 
-  sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+  const onConnectionUpdate = ({ connection, lastDisconnect, qr }) => {
     if (qr) {
-      console.log('\nEscaneie o QR code no WhatsApp (Aparelhos conectados > Conectar aparelho):\n');
-      qrcode.generate(qr, { small: true });
+      if (usePairingCode) {
+        // O evento "qr" indica que o socket já pode pedir o código de pareamento.
+        if (!pairingRequested) {
+          pairingRequested = true;
+          sock
+            .requestPairingCode(PAIRING_NUMBER)
+            .then(printPairingCode)
+            .catch((err) => {
+              pairingRequested = false; // tenta de novo no próximo "qr"
+              console.error('Não consegui pedir o código de pareamento:', err.message);
+            });
+        }
+      } else {
+        console.log('\nEscaneie o QR code no WhatsApp (Aparelhos conectados > Conectar aparelho):\n');
+        qrcode.generate(qr, { small: true });
+      }
     }
     if (connection === 'open') {
+      reconnectAttempts = 0;
       console.log('✅ Bot conectado! Mande um vídeo para o número do bot.');
     }
     if (connection === 'close') {
+      // Solta os listeners deste socket para que ele não reaja mais a nada.
+      sock.ev.off('creds.update', saveCreds);
+      sock.ev.off('connection.update', onConnectionUpdate);
+      sock.ev.off('messages.upsert', onMessages);
+      if (sock !== currentSock) return;
+
       const code = lastDisconnect?.error?.output?.statusCode;
       if (code === DisconnectReason.loggedOut) {
-        console.log('Sessão encerrada. Apague a pasta "auth" e rode de novo para gerar outro QR.');
+        console.log(
+          `Sessão encerrada. Apague a pasta "${AUTH_DIR}" e rode de novo para conectar outra vez.`,
+        );
         process.exit(1);
       }
-      console.log(`Conexão caiu (código ${code}). Reconectando...`);
-      setTimeout(start, 2000);
+      if (code === DisconnectReason.restartRequired) {
+        // Normal logo depois de parear: o WhatsApp pede para reconectar na hora.
+        console.log('Pareamento aceito, reiniciando a conexão...');
+        scheduleReconnect(500);
+        return;
+      }
+      console.log(`Conexão caiu (código ${code ?? 'desconhecido'}).`);
+      scheduleReconnect();
     }
-  });
+  };
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+  const onMessages = async ({ messages, type }) => {
     if (type !== 'notify') return;
     for (const msg of messages) {
       handleMessage(sock, msg).catch((err) => console.error('Erro inesperado:', err));
     }
-  });
+  };
+
+  sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('connection.update', onConnectionUpdate);
+  sock.ev.on('messages.upsert', onMessages);
 }
 
-start();
+if (PAIRING_NUMBER) {
+  console.log(`Login por código de pareamento ativado para o número +${PAIRING_NUMBER}.`);
+}
+start().catch((err) => {
+  console.error('Erro ao iniciar a conexão:', err.message);
+  scheduleReconnect();
+});
